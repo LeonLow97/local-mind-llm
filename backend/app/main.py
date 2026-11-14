@@ -1,0 +1,72 @@
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import asyncpg
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from .database import create_database
+from .ollama import OllamaError
+from .repositories import ConversationChanged, ConversationNotFound
+from .routers import chat, conversations
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    pool = await create_database()
+    app.state.pool = pool
+    try:
+        async with httpx.AsyncClient(
+            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
+            timeout=httpx.Timeout(120.0, connect=5.0, write=5.0, pool=5.0),
+            trust_env=False,
+        ) as client:
+            app.state.ollama_client = client
+            yield
+    finally:
+        await pool.close()
+
+
+app = FastAPI(title="Local LLM Chat", version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+        ).split(",")
+        if origin.strip()
+    ],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.exception_handler(ConversationNotFound)
+async def conversation_not_found(request: Request, error: ConversationNotFound) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Conversation not found."})
+
+
+@app.exception_handler(ConversationChanged)
+async def conversation_changed(request: Request, error: ConversationChanged) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "Conversation changed. Reload it and try again."})
+
+
+@app.exception_handler(OllamaError)
+async def ollama_error(request: Request, error: OllamaError) -> JSONResponse:
+    return JSONResponse(status_code=error.status_code, content={"detail": str(error)})
+
+
+async def database_error(request: Request, error: Exception) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": "Conversation storage is unavailable. Please try again."})
+
+
+for database_exception in (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+    app.add_exception_handler(database_exception, database_error)
+
+
+app.include_router(conversations.router)
+app.include_router(chat.router)
