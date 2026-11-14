@@ -9,9 +9,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .database import create_database
+from .document_repository import DocumentNotFound, DocumentRepository
+from .document_service import DocumentError, DocumentService, UploadSettings
 from .ollama import OllamaError
 from .repositories import ConversationChanged, ConversationNotFound
-from .routers import chat, conversations
+from .routers import chat, conversations, documents
+from .vector_repository import VectorRepository, create_qdrant_client
+from .vector_service import VectorService
 
 
 @asynccontextmanager
@@ -25,7 +29,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             trust_env=False,
         ) as client:
             app.state.ollama_client = client
-            yield
+            qdrant_client = create_qdrant_client()
+            try:
+                app.state.qdrant_client = qdrant_client
+                document_service = DocumentService(
+                    DocumentRepository(pool), VectorService(VectorRepository(qdrant_client), client),
+                    UploadSettings.from_environment(),
+                )
+                try:
+                    app.state.documents = document_service
+                    await document_service.initialize()
+                    yield
+                finally:
+                    await document_service.close()
+            finally:
+                await qdrant_client.close()
     finally:
         await pool.close()
 
@@ -60,6 +78,16 @@ async def ollama_error(request: Request, error: OllamaError) -> JSONResponse:
     return JSONResponse(status_code=error.status_code, content={"detail": str(error)})
 
 
+@app.exception_handler(DocumentNotFound)
+async def document_not_found(request: Request, error: DocumentNotFound) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Document not found."})
+
+
+@app.exception_handler(DocumentError)
+async def document_error(request: Request, error: DocumentError) -> JSONResponse:
+    return JSONResponse(status_code=error.status_code, content={"detail": str(error)})
+
+
 async def database_error(request: Request, error: Exception) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": "Conversation storage is unavailable. Please try again."})
 
@@ -70,3 +98,4 @@ for database_exception in (asyncpg.PostgresError, asyncpg.InterfaceError, OSErro
 
 app.include_router(conversations.router)
 app.include_router(chat.router)
+app.include_router(documents.router)

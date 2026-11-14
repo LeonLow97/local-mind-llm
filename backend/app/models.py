@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID
@@ -23,3 +23,44 @@ class Message:
     role: Literal["user", "assistant"]
     content: str
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TextChunk:
+    content: str
+    chunk_index: int
+    document_id: UUID | None = None
+    metadata: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddedChunk:
+    chunk: TextChunk
+    embedding: list[float]
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    chunk_id: UUID
+    content: str
+    score: float
+    document_id: UUID
+    chunk_index: int
+    metadata: dict[str, object] = field(default_factory=dict)
+
+
+DocumentStatus = Literal["pending", "processing", "completed", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class Document:
+    id: UUID
+    filename: str
+    storage_name: str
+    content_type: str
+    size_bytes: int
+    status: DocumentStatus
+    chunk_count: int
+    error: str | None
+    created_at: datetime
+    updated_at: datetime

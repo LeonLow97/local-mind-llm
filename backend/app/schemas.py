@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
+from .models import DocumentStatus
+
 ConversationTitle = Annotated[
     str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=120)
 ]
@@ -67,3 +69,17 @@ class MessageResponse(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     created_at: datetime
+
+
+class DocumentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    filename: str
+    content_type: str
+    size_bytes: int
+    status: DocumentStatus
+    chunk_count: int
+    error: str | None
+    created_at: datetime
+    updated_at: datetime

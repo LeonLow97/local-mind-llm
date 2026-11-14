@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 from collections.abc import Awaitable, Callable
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -363,9 +363,10 @@ class ChatTests(ChatTestCase):
             ), 0)
 
     async def test_client_lifespan(self) -> None:
+        qdrant = AsyncMock()
         with patch.dict(os.environ, {
             "OLLAMA_BASE_URL": "http://localhost:12345/", "DATABASE_URL": self.database_url
-        }):
+        }), patch("app.main.create_qdrant_client", return_value=qdrant):
             async with lifespan(app):
                 client = app.state.ollama_client
                 pool = app.state.pool
@@ -373,8 +374,11 @@ class ChatTests(ChatTestCase):
                 self.assertFalse(client.is_closed)
                 self.assertFalse(pool.is_closing())
                 self.assertEqual(await pool.fetchval("SELECT 1"), 1)
+                self.assertIs(app.state.qdrant_client, qdrant)
+                qdrant.close.assert_not_awaited()
             self.assertTrue(client.is_closed)
             self.assertTrue(pool.is_closing())
+            qdrant.close.assert_awaited_once()
 
     async def test_missing_message_and_malformed_json(self) -> None:
         self.assertEqual((await self.client.post("/chat", json={"conversation_id": self.conversation_id})).status_code, 422)

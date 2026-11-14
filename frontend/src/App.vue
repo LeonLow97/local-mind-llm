@@ -4,6 +4,7 @@ import AppIcon from './components/AppIcon.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ChatHistory from './components/ChatHistory.vue'
 import ConversationSidebar from './components/ConversationSidebar.vue'
+import DocumentsPanel from './components/DocumentsPanel.vue'
 import { useConversations } from './composables/useConversations'
 
 const {
@@ -15,6 +16,7 @@ const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
 const historyDialog = ref<HTMLDialogElement | null>(null)
 const drawerOpen = ref(false)
 const isDark = ref(true)
+const showingDocuments = ref(false)
 
 watchEffect(() => {
   document.documentElement.dataset.theme = isDark.value ? 'dark' : 'light'
@@ -41,20 +43,27 @@ function closeHistory() {
 }
 
 async function newChat() {
+  showingDocuments.value = false
   closeHistory()
   await newConversation()
   composer.value?.reset()
 }
 
 async function selectChat(id: string) {
+  showingDocuments.value = false
   closeHistory()
   await selectConversation(id)
   composer.value?.reset()
 }
+
+async function toggleDocuments() {
+  if (!showingDocuments.value) await stopGeneration('navigation')
+  showingDocuments.value = !showingDocuments.value
+}
 </script>
 
 <template>
-  <a class="skip-link" href="#prompt">Skip to message input</a>
+  <a class="skip-link" :href="showingDocuments ? '#document-file' : '#prompt'">{{ showingDocuments ? 'Skip to document upload' : 'Skip to message input' }}</a>
   <div class="workspace">
     <aside class="sidebar" aria-label="Workspace sidebar">
       <ConversationSidebar :conversations="conversations" :selected-id="selectedId" :sending-id="sendingId" :busy="isMutating" :loading="isLoading" :rename-conversation="renameConversation" @create="newChat" @select="selectChat" @remove="removeConversation" />
@@ -69,8 +78,9 @@ async function selectChat(id: string) {
     <main id="conversation" class="main-panel">
       <header class="topbar">
         <button class="mobile-history icon-button" type="button" aria-label="Open conversations" aria-haspopup="dialog" :aria-expanded="drawerOpen" @click="openHistory"><AppIcon name="menu" /></button>
-        <div class="page-title"><h1 :title="title">{{ title }}</h1></div>
+        <div class="page-title"><h1 :title="showingDocuments ? 'Documents' : title">{{ showingDocuments ? 'Documents' : title }}</h1></div>
         <div class="topbar-actions">
+          <button class="documents-button documents-toggle" type="button" :aria-pressed="showingDocuments" @click="toggleDocuments">{{ showingDocuments ? 'Back to chat' : 'Documents' }}</button>
           <span class="preview-badge"><span class="status-dot"></span> Local model</span>
           <button class="theme-toggle" type="button" role="switch" aria-label="Dark mode" :aria-checked="isDark" :title="isDark ? 'Switch to light mode' : 'Switch to dark mode'" @click="isDark = !isDark">
             <AppIcon :name="isDark ? 'sun' : 'moon'" />
@@ -79,7 +89,8 @@ async function selectChat(id: string) {
         </div>
       </header>
 
-      <div class="chat-area" :class="{ 'chat-area--empty': !messages.length }">
+      <DocumentsPanel v-if="showingDocuments" />
+      <div v-show="!showingDocuments" class="chat-area" :class="{ 'chat-area--empty': !messages.length }">
         <p v-if="isLoading && !messages.length" class="history-loading" role="status">Loading conversation…</p>
         <section v-else-if="!messages.length" class="welcome" aria-labelledby="welcome-title">
           <div class="welcome-symbol"><AppIcon name="spark" /></div>

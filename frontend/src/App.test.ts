@@ -56,6 +56,7 @@ function server(initial: Conversation[] = [], initialMessages: ChatMessage[] = [
   const fetch = vi.fn(async (url: string, options: RequestInit = {}) => {
     const path = new URL(url).pathname
     const method = options.method || 'GET'
+    if (path === '/documents' && method === 'GET') return json([])
     if (path === '/conversations' && method === 'GET') {
       if (listError) throw new TypeError('Failed to fetch')
       return json([...conversations].sort((a, b) => b.updated_at.localeCompare(a.updated_at)))
@@ -166,6 +167,22 @@ afterEach(() => {
 })
 
 describe('persistent chat UI', () => {
+  it('preserves the chat and prompt draft while visiting documents', async () => {
+    server([conversation(firstId)], [message(firstId, 'Saved history')])
+    const root = mount()
+    await ready(root)
+    await enterPrompt(root, 'An unfinished prompt')
+    root.querySelector<HTMLButtonElement>('.documents-toggle')!.click()
+    await vi.waitFor(() => expect(root.querySelector('.document-upload')).not.toBeNull())
+    expect(root.querySelector('h1')?.textContent).toBe('Documents')
+    expect(root.querySelector<HTMLElement>('.chat-area')?.style.display).toBe('none')
+    root.querySelector<HTMLButtonElement>('.documents-toggle')!.click()
+    await vi.waitFor(() => expect(root.querySelector('.document-upload')).toBeNull())
+    expect(root.querySelector('textarea')?.value).toBe('An unfinished prompt')
+    expect(contents(root)).toEqual(['Saved history'])
+    expect(localStorage.getItem('local.selectedConversation')).toBe(firstId)
+  })
+
   it('restores the selected conversation and messages on a new page load', async () => {
     const api = server([conversation(firstId), conversation(secondId, 'Other chat')], [
       message(firstId, 'First history'), message(secondId, 'Restored history'),
