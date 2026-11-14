@@ -2,11 +2,15 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 
+const COMPOSITION_CONFIRM_WINDOW_MS = 50
+
 const emit = defineEmits<{ send: [content: string]; stop: [] }>()
 const props = withDefaults(defineProps<{ loading: boolean; generating?: boolean }>(), { generating: false })
 const draft = ref('')
 const textarea = ref<HTMLTextAreaElement | null>(null)
 const canSend = computed(() => !props.loading && draft.value.trim().length > 0)
+let compositionActive = false
+let lastCompositionEndAt: number | null = null
 
 function resize() {
   if (!textarea.value) return
@@ -36,9 +40,22 @@ function submit() {
   focus()
 }
 
+function onCompositionStart() {
+  compositionActive = true
+  lastCompositionEndAt = null
+}
+
+function onCompositionEnd(event: CompositionEvent) {
+  compositionActive = false
+  lastCompositionEndAt = event.timeStamp
+}
+
 function onKeydown(event: KeyboardEvent) {
-  // Let IME users confirm a composed character without submitting the message.
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return
+  if (event.key !== 'Enter' || event.shiftKey) return
+  // Safari may deliver compositionend before the Enter that confirmed the text.
+  const confirmsComposition = lastCompositionEndAt !== null
+    && Math.abs(event.timeStamp - lastCompositionEndAt) < COMPOSITION_CONFIRM_WINDOW_MS
+  if (event.isComposing || compositionActive || confirmsComposition) return
   event.preventDefault()
   submit()
 }
@@ -59,6 +76,8 @@ defineExpose({ setDraft, reset })
         rows="2"
         placeholder="Message Local"
         aria-describedby="composer-help"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
         @keydown="onKeydown"
       ></textarea>
       <div class="composer-bottom">

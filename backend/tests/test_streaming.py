@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 import httpx
 from starlette.requests import ClientDisconnect
+from test_chat import ChatTestCase
 
 from app.main import app
-from test_chat import ChatTestCase
 
 
 class ControlledOllamaStream(httpx.AsyncByteStream):
@@ -37,13 +37,13 @@ class ControlledOllamaStream(httpx.AsyncByteStream):
 
 
 class StreamingTests(ChatTestCase):
-    async def start_stream(self, spec: str = "2.4", fail_send: bool = False):
+    async def start_stream(self, spec: str = "2.4", fail_send: bool = False, wait_for_generation: bool = True, model: str = "qwen3:4b"):
         upstream = ControlledOllamaStream()
         self.ollama_stream = upstream
         incoming: asyncio.Queue[dict] = asyncio.Queue()
         outgoing: asyncio.Queue[dict] = asyncio.Queue()
         incoming.put_nowait({"type": "http.request", "body": json.dumps({
-            "conversation_id": self.conversation_id, "message": "Explain this"
+            "conversation_id": self.conversation_id, "message": "Explain this", "model": model,
         }).encode(), "more_body": False})
 
         async def receive():
@@ -74,7 +74,8 @@ class StreamingTests(ChatTestCase):
         headers = dict(start["headers"])
         self.assertIn(b"text/event-stream", headers[b"content-type"])
         self.assertEqual(headers[b"x-accel-buffering"], b"no")
-        await asyncio.wait_for(upstream.started.wait(), 2)
+        if wait_for_generation:
+            await asyncio.wait_for(upstream.started.wait(), 2)
         return upstream, incoming, outgoing, task
 
     async def next_event(self, outgoing: asyncio.Queue[dict]) -> dict:
@@ -111,11 +112,31 @@ class StreamingTests(ChatTestCase):
         response = await self.chat("Next question")
         self.assertEqual(self.events(response)[-1]["type"], "done")
         context = json.loads(self.ollama_requests[-1].content)["messages"]
-        self.assertEqual(context, [
+        self.assertEqual(context[1:], [
             {"role": "user", "content": "Explain this"},
             {"role": "assistant", "content": "A **load balancer**."},
             {"role": "user", "content": "Next question"},
         ])
+
+    async def test_disconnect_cancels_retrieval_before_generation(self) -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def retrieve(*args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        with patch.object(self.retriever, 'retrieve', side_effect=retrieve):
+            _, incoming, _, task = await self.start_stream(wait_for_generation=False)
+            await asyncio.wait_for(started.wait(), 2)
+            incoming.put_nowait({'type': 'http.disconnect'})
+            await asyncio.wait_for(task, 2)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.ollama_requests, [])
+        self.assertEqual(await self.history(), [])
 
     async def test_incomplete_upstream_does_not_save_partial_messages(self) -> None:
         upstream, _, outgoing, task = await self.start_stream()
@@ -151,7 +172,7 @@ class StreamingTests(ChatTestCase):
         self.assertEqual(await self.history(), [])
 
     async def test_disconnect_closes_idle_upstream_on_current_asgi(self) -> None:
-        upstream, incoming, _, task = await self.start_stream()
+        upstream, incoming, _, task = await self.start_stream(model="deepseek-r1:8b")
         incoming.put_nowait({"type": "http.disconnect"})
         await asyncio.wait_for(task, 2)
         self.assertTrue(upstream.closed.is_set())
@@ -201,7 +222,7 @@ class StreamingTests(ChatTestCase):
             finally:
                 cancelled.set()
 
-        with patch("app.repositories.ConversationRepository.save_exchange", new=save_exchange):
+        with patch("app.repositories.conversations.ConversationRepository.save_exchange", new=save_exchange):
             upstream, incoming, outgoing, task = await self.start_stream()
             upstream.packet({"message": {"content": "Complete text"}, "done": True})
             self.assertEqual((await self.next_event(outgoing))["type"], "content")

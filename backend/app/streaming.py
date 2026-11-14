@@ -10,15 +10,17 @@ from fastapi import Request
 from starlette.responses import StreamingResponse
 from starlette.types import Send
 
-from .ollama import OllamaError
-from .repositories import ConversationChanged, ConversationNotFound
-from .schemas import ChatEvent, ErrorEvent
+from app.repositories.conversations import ConversationChanged, ConversationNotFound
+from app.schemas import ChatEvent, ErrorEvent
+from app.services.ollama import OllamaError
+from app.services.retrieval import RetrievalError
+
 
 logger = logging.getLogger(__name__)
 
 
 def error_event(error: Exception) -> ErrorEvent:
-    if isinstance(error, OllamaError):
+    if isinstance(error, (OllamaError, RetrievalError)):
         return ErrorEvent(message=str(error), status_code=error.status_code)
     if isinstance(error, ConversationNotFound):
         return ErrorEvent(message="Conversation not found.", status_code=404)

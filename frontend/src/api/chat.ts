@@ -1,10 +1,21 @@
-import type { ChatDeltaEvent, ChatDoneEvent, ChatStreamEvent } from '../types/chat'
+import type { ChatDoneEvent, ChatSource, ChatStreamEvent, ChatUpdateEvent } from '../types/chat'
 import { ApiError, isRecord, requestResponse } from './client'
+
+export function isChatSource(value: unknown): value is ChatSource {
+  return isRecord(value) && typeof value.citation === 'number' && Number.isInteger(value.citation) && value.citation > 0
+    && typeof value.chunk_id === 'string' && typeof value.document_id === 'string' && typeof value.filename === 'string'
+    && typeof value.chunk_index === 'number' && Number.isInteger(value.chunk_index) && value.chunk_index >= 0
+    && typeof value.score === 'number' && Number.isFinite(value.score)
+    && isRecord(value.metadata) && !Array.isArray(value.metadata)
+}
 
 function parseEvent(name: string, text: string): ChatStreamEvent {
   let data: unknown
   try { data = JSON.parse(text) } catch { /* Validated below. */ }
   if (isRecord(data) && data.type === name) {
+    if (name === 'sources' && Array.isArray(data.sources) && data.sources.every(isChatSource)) {
+      return { type: name, sources: data.sources }
+    }
     if ((name === 'thinking' || name === 'content') && typeof data.text === 'string') {
       return { type: name, text: data.text }
     }
@@ -20,7 +31,7 @@ function parseEvent(name: string, text: string): ChatStreamEvent {
 
 export async function streamReply(
   conversationId: string, message: string, signal: AbortSignal,
-  onDelta: (event: ChatDeltaEvent) => void,
+  onDelta: (event: ChatUpdateEvent) => void, documentIds?: string[] | null, model?: string,
 ): Promise<ChatDoneEvent> {
   const controller = new AbortController()
   const abort = () => controller.abort()
@@ -38,7 +49,7 @@ export async function streamReply(
     const response = await requestResponse('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({ conversation_id: conversationId, message }),
+      body: JSON.stringify({ conversation_id: conversationId, message, document_ids: documentIds ?? undefined, model }),
       signal: controller.signal,
     })
     if (!response.headers.get('Content-Type')?.toLowerCase().startsWith('text/event-stream') || !response.body) {

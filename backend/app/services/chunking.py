@@ -4,7 +4,7 @@ from uuid import UUID
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from .models import TextChunk
+from app.models import TextChunk
 
 
 def chunk_text(

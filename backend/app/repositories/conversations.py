@@ -1,9 +1,11 @@
+import json
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import asyncpg
 
-from .models import Conversation, Message, utc_now
+from app.models import Conversation, Message, Source, utc_now
 
 
 class ConversationNotFound(Exception):
@@ -55,7 +57,9 @@ class ConversationRepository:
             raise ConversationNotFound
         return Conversation(**row)
 
-    async def snapshot(self, conversation_id: UUID) -> tuple[Conversation, list[Message]]:
+    async def snapshot(
+        self, conversation_id: UUID, *, max_messages: int | None = None,
+    ) -> tuple[Conversation, list[Message]]:
         async with self.pool.acquire(timeout=5) as connection, connection.transaction():
             # Writers also lock this row, so the version and history agree.
             row = await connection.fetchrow(
@@ -69,12 +73,23 @@ class ConversationRepository:
                 raise ConversationNotFound
             rows = await connection.fetch(
                 """
-                SELECT id, conversation_id, role, content, created_at
-                FROM messages WHERE conversation_id = $1 ORDER BY created_at, id
+                SELECT message.id, message.conversation_id, message.role, message.content, message.created_at,
+                       coalesce(reference.sources, '[]'::jsonb) AS sources
+                FROM messages AS message
+                LEFT JOIN message_sources AS reference ON reference.message_id = message.id
+                WHERE message.conversation_id = $1 ORDER BY message.created_at DESC, message.id DESC
+                LIMIT $2
                 """,
-                conversation_id,
+                conversation_id, max_messages,
             )
-        return Conversation(**row), [Message(**message) for message in rows]
+        messages = []
+        for message in reversed(rows):
+            data = dict(message)
+            sources = [Source(**{**source, "chunk_id": UUID(source["chunk_id"]),
+                                 "document_id": UUID(source["document_id"])})
+                       for source in json.loads(data.pop("sources"))]
+            messages.append(Message(**data, sources=sources))
+        return Conversation(**row), messages
 
     async def delete(self, conversation_id: UUID) -> None:
         async with self.pool.acquire(timeout=5) as connection:
@@ -85,7 +100,8 @@ class ConversationRepository:
                 raise ConversationNotFound
 
     async def save_exchange(
-        self, conversation_id: UUID, version: datetime, prompt: str, reply: str, first_message: bool
+        self, conversation_id: UUID, version: datetime, prompt: str, reply: str, first_message: bool,
+        *, sources: list[Source] | None = None,
     ) -> UUID:
         assistant_id = uuid4()
         async with self.pool.acquire(timeout=5) as connection, connection.transaction():
@@ -112,6 +128,11 @@ class ConversationRepository:
                 ],
             )
             title = row["title"]
+            if sources:
+                await connection.execute(
+                    "INSERT INTO message_sources (message_id, sources) VALUES ($1, $2::jsonb)",
+                    assistant_id, json.dumps([asdict(source) for source in sources], default=str, allow_nan=False),
+                )
             if first_message and title == "New chat":
                 title = " ".join(prompt.split())[:120]
             await connection.execute(

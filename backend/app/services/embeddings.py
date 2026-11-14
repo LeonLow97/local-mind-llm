@@ -5,15 +5,15 @@ from collections.abc import Sequence
 
 import httpx
 
-from .models import EmbeddedChunk, TextChunk
-from .ollama import OllamaError
+from app.models import EmbeddedChunk, TextChunk
+from app.services.ollama import OllamaError
 
 
 class EmbeddingError(OllamaError):
     """An embedding failure with a safe message and upstream status category."""
 
 
-def embedding_model_name() -> str:
+def get_embedding_model_name() -> str:
     model = os.getenv("OLLAMA_EMBEDDING_MODEL", "embeddinggemma").strip()
     if not model:
         raise ValueError("OLLAMA_EMBEDDING_MODEL must not be empty.")
@@ -63,7 +63,7 @@ async def embed_texts(texts: Sequence[str], client: httpx.AsyncClient) -> list[l
         if not text.strip():
             raise ValueError("Embedding inputs must not be empty or whitespace-only.")
 
-    model = embedding_model_name()
+    model = get_embedding_model_name()
     try:
         batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "32"))
     except ValueError as error:

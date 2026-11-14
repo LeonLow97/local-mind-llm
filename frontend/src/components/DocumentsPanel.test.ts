@@ -150,6 +150,38 @@ describe('documents panel', () => {
     expect(root.querySelectorAll('.document-card')).toHaveLength(1)
   })
 
+  it('confirms refresh and expires its feedback while processing continues to poll', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.listDocuments).mockResolvedValue([record({ status: 'processing' })])
+    const root = await mount()
+    let finish!: (items: DocumentRecord[]) => void
+    vi.mocked(api.listDocuments).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    root.querySelector<HTMLButtonElement>('.refresh-button')!.click()
+    await nextTick()
+    expect(root.querySelector('.refresh-button')?.textContent).toContain('Refreshing')
+    finish([record({ status: 'processing' })])
+    await flush()
+    expect(root.querySelector('.refresh-feedback')?.textContent).toContain('Document list refreshed.')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(api.listDocuments).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(1500)
+    await flush()
+    expect(root.querySelector('.refresh-feedback')).toBeNull()
+  })
+
+  it('recovers automatic polling after a temporary list failure', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.listDocuments).mockResolvedValueOnce([record({ status: 'processing' })])
+    const root = await mount()
+    vi.mocked(api.listDocuments).mockRejectedValueOnce(new Error('Temporary network failure'))
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('Temporary network failure')
+    vi.mocked(api.listDocuments).mockResolvedValueOnce([record()])
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(root.querySelector('[role="alert"]')).toBeNull()
+    expect(root.querySelector('.document-status--completed')).not.toBeNull()
+  })
+
   it('aborts uploads and stops polling when closed', async () => {
     vi.useFakeTimers()
     vi.mocked(api.listDocuments).mockResolvedValue([record({ status: 'processing' })])

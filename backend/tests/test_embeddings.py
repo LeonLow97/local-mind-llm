@@ -8,9 +8,10 @@ from uuid import uuid4
 
 import httpx
 
-from app.chunking import chunk_text
-from app.embeddings import EmbeddingError, embed_chunks, embed_text, embed_texts
 from app.models import TextChunk
+from app.services.chunking import chunk_text
+from app.services.embeddings import EmbeddingError, embed_chunks, embed_text, embed_texts
+
 
 DEFAULT_RESPONSE = object()
 

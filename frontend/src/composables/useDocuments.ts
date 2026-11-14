@@ -1,4 +1,4 @@
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import * as api from '../api/documents'
 import type { DocumentRecord } from '../types/document'
 
@@ -8,64 +8,101 @@ export function useDocuments() {
   const isUploading = ref(false)
   const uploadProgress = ref(0)
   const deletingIds = ref(new Set<string>())
-  const error = ref('')
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let reading: AbortController | null = null
-  let uploading: AbortController | null = null
-  const deleting = new Set<AbortController>()
+  const actionError = ref('')
+  const listError = ref('')
+  const error = computed(() => actionError.value || listError.value)
+  const isRefreshing = ref(false)
+  const refreshMessage = ref('')
+  let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let refreshFeedbackTimer: ReturnType<typeof setTimeout> | undefined
+  let listRequest: AbortController | null = null
+  let manualRefreshRequest: AbortController | null = null
+  let uploadRequest: AbortController | null = null
+  const deleteRequests = new Set<AbortController>()
   let disposed = false
 
-  function scheduleRefresh() {
-    clearTimeout(timer)
+  function scheduleRefresh(delay = 2000) {
+    clearTimeout(pollTimer)
     if (!disposed && documents.value.some((item) => item.status === 'pending' || item.status === 'processing')) {
-      timer = setTimeout(() => void refresh(), 2000)
+      pollTimer = setTimeout(() => void loadDocuments(), delay)
     }
   }
 
-  function showError(cause: unknown) {
-    if (!disposed) error.value = cause instanceof Error ? cause.message : 'Something went wrong. Please try again.'
+  function showError(cause: unknown, fromList = false) {
+    if (!disposed) {
+      const target = fromList ? listError : actionError
+      target.value = cause instanceof Error ? cause.message : 'Something went wrong. Please try again.'
+    }
   }
 
-  async function refresh() {
+  function clearErrors() {
+    actionError.value = ''
+    listError.value = ''
+  }
+
+  async function loadDocuments(showFeedback = false) {
     if (disposed) return
-    clearTimeout(timer)
-    reading?.abort()
+    clearTimeout(pollTimer)
+    if (showFeedback) {
+      clearTimeout(refreshFeedbackTimer)
+      clearErrors()
+      isRefreshing.value = true
+      refreshMessage.value = 'Refreshing document list…'
+    }
+    listRequest?.abort()
     const controller = new AbortController()
-    reading = controller
+    listRequest = controller
+    if (showFeedback) manualRefreshRequest = controller
+    let refreshed = false
     try {
       const items = await api.listDocuments(controller.signal)
       if (disposed || controller.signal.aborted) return
       documents.value = items
-      scheduleRefresh()
+      listError.value = ''
+      refreshed = true
     } catch (cause) {
-      if (!controller.signal.aborted) showError(cause)
+      if (!controller.signal.aborted) {
+        showError(cause, true)
+        if (showFeedback) refreshMessage.value = ''
+      }
     } finally {
-      if (reading === controller && !disposed) isLoading.value = false
+      if (listRequest === controller && !disposed) {
+        isLoading.value = false
+        scheduleRefresh(refreshed ? 2000 : 5000)
+      }
+      if (manualRefreshRequest === controller && !disposed) {
+        manualRefreshRequest = null
+        isRefreshing.value = false
+        if (refreshed) {
+          refreshMessage.value = 'Document list refreshed.'
+          refreshFeedbackTimer = setTimeout(() => { refreshMessage.value = '' }, 3500)
+        } else refreshMessage.value = ''
+      }
     }
   }
 
-  async function upload(file: File): Promise<boolean> {
+  async function uploadDocument(file: File): Promise<boolean> {
     if (isUploading.value || disposed) return false
-    error.value = ''
+    clearErrors()
     if (!/\.(pdf|txt|md|markdown)$/i.test(file.name)) {
-      error.value = 'Choose a PDF, TXT, or Markdown file.'
+      actionError.value = 'Choose a PDF, TXT, or Markdown file.'
       return false
     }
     if (!file.size) {
-      error.value = 'The file is empty.'
+      actionError.value = 'The file is empty.'
       return false
     }
     isUploading.value = true
     uploadProgress.value = 0
     const controller = new AbortController()
-    uploading = controller
+    uploadRequest = controller
     try {
       const item = await api.uploadDocument(file, (percent) => {
         if (!disposed) uploadProgress.value = percent
       }, controller.signal)
       if (disposed) return false
       // An older poll must not replace a newly accepted upload.
-      reading?.abort()
+      listRequest?.abort()
       documents.value = [item, ...documents.value.filter((document) => document.id !== item.id)]
       scheduleRefresh()
       return true
@@ -77,46 +114,50 @@ export function useDocuments() {
         isUploading.value = false
         isLoading.value = false
       }
-      uploading = null
+      uploadRequest = null
     }
   }
 
-  async function remove(id: string) {
+  async function deleteDocument(id: string) {
     if (deletingIds.value.has(id) || disposed) return
-    error.value = ''
+    clearErrors()
     deletingIds.value.add(id)
     const controller = new AbortController()
-    deleting.add(controller)
+    deleteRequests.add(controller)
     try {
       await api.deleteDocument(id, controller.signal)
       if (disposed) return
-      reading?.abort()
+      listRequest?.abort()
       documents.value = documents.value.filter((item) => item.id !== id)
       scheduleRefresh()
     } catch (cause) {
       if (!controller.signal.aborted) {
         showError(cause)
-        await refresh()
+        await loadDocuments()
       }
     } finally {
       if (!disposed) deletingIds.value.delete(id)
-      deleting.delete(controller)
+      deleteRequests.delete(controller)
     }
   }
 
-  function retry() {
-    error.value = ''
-    void refresh()
+  function refreshDocuments() {
+    clearErrors()
+    void loadDocuments(true)
   }
 
-  onMounted(refresh)
+  onMounted(loadDocuments)
   onBeforeUnmount(() => {
     disposed = true
-    clearTimeout(timer)
-    reading?.abort()
-    uploading?.abort()
-    deleting.forEach((controller) => controller.abort())
+    clearTimeout(pollTimer)
+    clearTimeout(refreshFeedbackTimer)
+    listRequest?.abort()
+    uploadRequest?.abort()
+    deleteRequests.forEach((controller) => controller.abort())
   })
 
-  return { documents, isLoading, isUploading, uploadProgress, deletingIds, error, upload, remove, retry }
+  return {
+    documents, isLoading, isUploading, uploadProgress, deletingIds, error,
+    isRefreshing, refreshMessage, uploadDocument, deleteDocument, refreshDocuments,
+  }
 }

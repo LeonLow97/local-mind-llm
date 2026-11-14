@@ -4,7 +4,7 @@ from urllib.parse import quote
 import asyncpg
 
 
-def database_url() -> str:
+def get_database_url() -> str:
     if url := os.getenv("DATABASE_URL"):
         # Accept connection URLs from earlier versions of the application.
         return url.replace("postgresql+asyncpg://", "postgresql://", 1)
@@ -18,7 +18,7 @@ def database_url() -> str:
     return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
-async def create_database() -> asyncpg.Pool:
+async def create_database_pool() -> asyncpg.Pool:
     return await asyncpg.create_pool(
-        database_url(), min_size=1, max_size=10, timeout=5, command_timeout=30
+        get_database_url(), min_size=1, max_size=10, timeout=5, command_timeout=30
     )

@@ -27,12 +27,28 @@ export async function requestResponse(path: string, options: RequestInit = {}): 
 }
 
 export async function requestJson(path: string, options: RequestInit = {}): Promise<unknown> {
-  const response = await requestResponse(path, options)
-  if (response.status === 204) return undefined
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  options.signal?.addEventListener('abort', abort, { once: true })
+  if (options.signal?.aborted) abort()
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, 30_000)
   try {
-    return await response.json()
-  } catch {
-    throw new Error('The server returned an invalid reply.')
+    const response = await requestResponse(path, { ...options, signal: controller.signal })
+    if (response.status === 204) return undefined
+    try {
+      return await response.json()
+    } catch (cause) {
+      if (controller.signal.aborted) throw cause
+      throw new Error('The server returned an invalid reply.')
+    }
+  } catch (cause) {
+    if (timedOut) throw new Error('Request timed out. Please try again.')
+    if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    throw cause
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', abort)
   }
 }
 

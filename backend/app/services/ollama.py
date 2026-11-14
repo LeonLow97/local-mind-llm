@@ -1,9 +1,10 @@
 import json
-import os
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 import httpx
+
+from app.config import chat_timeout_seconds
 
 
 class OllamaError(Exception):
@@ -20,16 +21,19 @@ class OllamaChunk:
     content: str = ""
 
 
-async def stream_reply(messages: list[dict[str, str]], client: httpx.AsyncClient) -> AsyncGenerator[OllamaChunk, None]:
+async def stream_reply(
+    messages: list[dict[str, str]], client: httpx.AsyncClient, *, model: str, think: bool,
+) -> AsyncGenerator[OllamaChunk, None]:
     try:
         async with client.stream(
             "POST", "api/chat",
             json={
-                "model": os.getenv("OLLAMA_MODEL", "qwen3:4b"),
+                "model": model,
                 "messages": messages,
-                "think": True,
+                **({"think": True} if think else {}),
                 "stream": True,
             },
+            timeout=httpx.Timeout(chat_timeout_seconds(), connect=5.0, write=5.0, pool=5.0),
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():

@@ -5,6 +5,7 @@ import { ApiError } from '../api/client'
 import type { ChatMessage, Conversation } from '../types/chat'
 
 const selectionKey = 'local.selectedConversation'
+type RetryAction = (documentIds?: string[] | null, model?: string) => Promise<void>
 
 export function useConversations() {
   const conversations = ref<Conversation[]>([])
@@ -15,7 +16,7 @@ export function useConversations() {
   const isLoading = ref(true)
   const isMutating = ref(false)
   const error = ref('')
-  const retryAction = shallowRef<(() => Promise<void>) | null>(null)
+  const retryAction = shallowRef<RetryAction | null>(null)
   let readRequest: AbortController | null = null
   let chatRequest: AbortController | null = null
   let chatTask: Promise<void> | null = null
@@ -34,7 +35,7 @@ export function useConversations() {
     } catch { /* History still works when browser storage is disabled. */ }
   }
 
-  function showError(cause: unknown, retry: () => Promise<void>) {
+  function showError(cause: unknown, retry: RetryAction) {
     if (disposed) return
     error.value = cause instanceof Error ? cause.message : 'Something went wrong. Please try again.'
     retryAction.value = retry
@@ -45,9 +46,9 @@ export function useConversations() {
     retryAction.value = null
   }
 
-  async function refreshList() {
+  async function refreshList(signal?: AbortSignal) {
     const version = ++listVersion
-    const items = await api.listConversations()
+    const items = await api.listConversations(signal)
     if (!disposed && version === listVersion) conversations.value = items
   }
 
@@ -154,22 +155,23 @@ export function useConversations() {
   }
 
   async function stopGeneration(reason: 'stopped' | 'navigation' = 'stopped') {
+    if (chatRequest) readRequest?.abort()
     chatRequest?.abort(reason)
     await chatTask
   }
 
-  function sendMessage(content: string): Promise<void> {
+  function sendMessage(content: string, documentIds: string[] | null = null, model?: string): Promise<void> {
     const prompt = content.trim()
     if (!prompt || composerBusy.value) return Promise.resolve()
     clearError()
     isSending.value = true
     const controller = new AbortController()
     chatRequest = controller
-    chatTask = performSend(prompt, controller)
+    chatTask = performSend(prompt, controller, documentIds === null ? null : [...documentIds], model)
     return chatTask
   }
 
-  async function performSend(prompt: string, controller: AbortController) {
+  async function performSend(prompt: string, controller: AbortController, documentIds: string[] | null, model?: string) {
     const previousMessages = new Set(messages.value.map((item) => item.id))
     let id = selectedId.value
     let userId: string | null = null
@@ -202,19 +204,20 @@ export function useConversations() {
       )
       const done = await streamReply(id, prompt, controller.signal, (event) => {
         if (disposed || controller.signal.aborted) return
-        if (event.type === 'thinking') pending.thinking += event.text
+        if (event.type === 'sources') pending.sources = event.sources
+        else if (event.type === 'thinking') pending.thinking += event.text
         else pending.content += event.text
-      })
+      }, documentIds, model)
       saved = true
       if (disposed) return
       pending.id = done.assistant_message_id
       pending.status = 'complete'
-      await refreshList()
+      await refreshList(controller.signal)
       if (selectedId.value === id) await selectConversation(id, false)
     } catch (cause) {
       if (disposed) return
       if (saved) {
-        showError(new Error('Reply saved. Could not refresh history.'), reload)
+        if (!controller.signal.aborted) showError(new Error('Reply saved. Could not refresh history.'), reload)
       } else {
         const cancelled = controller.signal.aborted
         const partial = Boolean(assistant?.content || assistant?.thinking)
@@ -226,7 +229,7 @@ export function useConversations() {
         }
         if (!cancelled) {
           const target = id
-          showError(cause, async () => {
+          showError(cause, async (scope, selectedModel) => {
             if (target) {
               await selectConversation(target)
               if (selectedId.value !== target || error.value) return
@@ -236,7 +239,7 @@ export function useConversations() {
               if (last?.role === 'assistant' && !previousMessages.has(last.id)
                 && user?.role === 'user' && user.content === prompt) return
             }
-            await sendMessage(prompt)
+            await sendMessage(prompt, scope === undefined ? documentIds : scope, selectedModel ?? model)
           })
         }
       }
@@ -256,11 +259,11 @@ export function useConversations() {
     chatRequest?.abort('navigation')
   }
 
-  async function retry() {
+  async function retry(documentIds?: string[] | null, model?: string) {
     if (composerBusy.value || !retryAction.value) return
     const action = retryAction.value
     clearError()
-    await action()
+    await action(documentIds, model)
   }
 
   onMounted(async () => {

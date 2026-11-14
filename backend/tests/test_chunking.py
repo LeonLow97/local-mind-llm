@@ -1,7 +1,7 @@
 import unittest
 from uuid import uuid4
 
-from app.chunking import chunk_text
+from app.services.chunking import chunk_text
 
 
 class ChunkingTests(unittest.TestCase):

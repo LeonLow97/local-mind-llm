@@ -2,7 +2,7 @@ import asyncio
 import json
 import math
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from uuid import UUID, uuid5
@@ -11,7 +11,7 @@ import httpx
 from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
-from .models import EmbeddedChunk, SearchResult
+from app.models import EmbeddedChunk, SearchResult
 
 
 class VectorStoreError(Exception):
@@ -38,10 +38,11 @@ def create_qdrant_client() -> AsyncQdrantClient:
 
 
 @asynccontextmanager
-async def _storage_errors() -> AsyncIterator[None]:
+async def _storage_errors() -> AsyncGenerator[None, None]:
+    # Built-in TimeoutError is already covered by OSError.
     try:
         yield
-    except (UnexpectedResponse, ResponseHandlingException, httpx.RequestError, OSError, asyncio.TimeoutError) as error:
+    except (UnexpectedResponse, ResponseHandlingException, httpx.RequestError, OSError) as error:
         raise VectorStoreError("Vector storage is unavailable or the request failed. Please try again.") from error
 
 
@@ -162,7 +163,14 @@ class VectorRepository:
             batch = points[start:start + self.batch_size]
             try:
                 async with _storage_errors():
-                    result = await self.client.upsert(self.collection_name, points=batch, wait=True)
+                    # Let an accepted write finish before document cleanup deletes its points.
+                    # Cancelling the HTTP request alone cannot cancel work inside Qdrant.
+                    write = asyncio.create_task(self.client.upsert(self.collection_name, points=batch, wait=True))
+                    try:
+                        result = await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        await asyncio.gather(write, return_exceptions=True)
+                        raise
                 if result.status != models.UpdateStatus.COMPLETED:
                     raise VectorStoreError("Vector write has not completed.")
             except VectorStoreError as error:
@@ -171,12 +179,22 @@ class VectorRepository:
         return completed
 
     async def search(
-        self, vector: list[float], model: str, top_k: int, document_id: UUID | None = None
+        self, vector: list[float], model: str, top_k: int, document_id: UUID | None = None,
+        *, document_ids: list[UUID] | None = None,
     ) -> list[SearchResult]:
         _validate_vector(vector)
         if type(top_k) is not int or top_k <= 0:
             raise ValueError("top_k must be a positive integer.")
-        query_filter = _document_filter(document_id) if document_id is not None else None
+        if document_ids is not None:
+            if document_id is not None or any(not isinstance(value, UUID) for value in document_ids):
+                raise ValueError("Use either document_id or a list of document UUIDs.")
+            if not document_ids:
+                return []
+            query_filter = models.Filter(must=[models.FieldCondition(
+                key="document_id", match=models.MatchAny(any=[str(value) for value in document_ids]),
+            )])
+        else:
+            query_filter = _document_filter(document_id) if document_id is not None else None
         await self.ensure_collection(len(vector), model)
         async with _storage_errors():
             result = await self.client.query_points(

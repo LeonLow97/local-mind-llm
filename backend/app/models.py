@@ -17,12 +17,24 @@ class Conversation:
 
 
 @dataclass(frozen=True, slots=True)
+class Source:
+    citation: int
+    chunk_id: UUID
+    document_id: UUID
+    filename: str
+    chunk_index: int
+    score: float
+    metadata: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class Message:
     id: UUID
     conversation_id: UUID
     role: Literal["user", "assistant"]
     content: str
     created_at: datetime
+    sources: list[Source] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

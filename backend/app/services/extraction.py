@@ -3,8 +3,8 @@ from uuid import UUID
 
 import pymupdf
 
-from .chunking import chunk_text
-from .models import TextChunk
+from app.models import TextChunk
+from app.services.chunking import chunk_text
 
 
 class ExtractionError(ValueError):

@@ -1,19 +1,19 @@
-import { createApp } from 'vue'
-import { afterEach, describe, expect, it } from 'vitest'
+import { createApp, nextTick, reactive } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import ChatMessage from './ChatMessage.vue'
 import type { ChatMessage as Message } from '../types/chat'
 
 let app: ReturnType<typeof createApp> | undefined
+let message: Message
 
 function mount(content: string, role: Message['role'] = 'assistant') {
   const root = document.createElement('div')
   document.body.append(root)
-  app = createApp(ChatMessage, {
-    message: {
+  message = reactive({
       id: 'message-id', conversation_id: 'conversation-id', role, content,
       created_at: '2026-01-01T00:00:00Z',
-    },
   })
+  app = createApp(ChatMessage, { message })
   app.mount(root)
   return root
 }
@@ -22,9 +22,55 @@ afterEach(() => {
   app?.unmount()
   app = undefined
   document.body.replaceChildren()
+  vi.useRealTimers()
 })
 
 describe('chat message Markdown', () => {
+  it('copies only the selected code block and recovers after clipboard failure', async () => {
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('Permission denied')).mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const root = mount('```txt\nfirst block\n```\n\n```txt\nsecond block\n```')
+    const button = root.querySelectorAll<HTMLButtonElement>('[data-code-copy]')[1]!
+    button.click()
+    await nextTick()
+    expect(button.dataset.copyState).toBe('failed')
+    button.querySelector('svg')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    await nextTick()
+    expect(writeText).toHaveBeenLastCalledWith('second block\n')
+    expect(button.dataset.copyState).toBe('copied')
+    expect(root.querySelector('[role="status"]')?.textContent).toContain('Code copied')
+  })
+
+  it('does not schedule clipboard feedback after the message is unmounted', async () => {
+    vi.useFakeTimers()
+    let finish!: () => void
+    vi.stubGlobal('navigator', { clipboard: { writeText: () => new Promise<void>((resolve) => { finish = resolve }) } })
+    const root = mount('```txt\nhello\n```')
+    root.querySelector<HTMLButtonElement>('[data-code-copy]')!.click()
+    app!.unmount()
+    app = undefined
+    finish()
+    await nextTick()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('batches token rendering and immediately flushes the final answer', async () => {
+    vi.useFakeTimers()
+    const root = mount('Initial')
+    message.status = 'streaming'
+    message.content = 'First token'
+    await nextTick()
+    message.content = 'First token and second token'
+    await nextTick()
+    expect(root.querySelector('.markdown-content')?.textContent).toBe('Initial')
+    await vi.advanceTimersByTimeAsync(80)
+    expect(root.querySelector('.markdown-content')?.textContent).toContain('second token')
+    message.content += ' final'
+    message.status = 'complete'
+    await nextTick()
+    expect(root.querySelector('.markdown-content')?.textContent).toContain('final')
+  })
   it('renders assistant headings, formatting, lists, links, and code', () => {
     const root = mount([
       '## Load balancing',

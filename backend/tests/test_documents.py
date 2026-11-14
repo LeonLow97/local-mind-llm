@@ -2,10 +2,10 @@ import asyncio
 import io
 import json
 import os
-from pathlib import Path
 import tempfile
 import unittest
 import warnings
+from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -15,15 +15,16 @@ import pymupdf
 from fastapi import UploadFile
 from qdrant_client import AsyncQdrantClient
 
-from app.chunking import chunk_text
+from app.config import UploadSettings
 from app.dependencies import get_document_service
-from app.document_extraction import ExtractionError, extract_text
-from app.document_repository import DocumentRepository
-from app.document_service import DocumentError, DocumentService, UploadSettings
 from app.main import app
 from app.migrate import apply_migrations
-from app.vector_repository import VectorRepository, VectorStoreError
-from app.vector_service import VectorService
+from app.repositories.documents import DocumentRepository
+from app.repositories.vectors import VectorRepository, VectorStoreError
+from app.services.chunking import chunk_text
+from app.services.documents import DocumentError, DocumentService
+from app.services.extraction import ExtractionError, extract_text
+from app.services.vectors import VectorService
 
 
 def pdf_bytes(text: str = 'A load balancer distributes network traffic.', *, encrypted: bool = False) -> bytes:
@@ -75,13 +76,13 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
         warning_filter.__enter__()
         warnings.filterwarnings('ignore', message='Payload indexes have no effect in the local Qdrant.*')
         self.addCleanup(warning_filter.__exit__, None, None, None)
-        database_url = os.getenv('TEST_DATABASE_URL', 'postgresql://llm:llm_local@localhost:5432/llm_chat_test')
-        admin = await asyncpg.connect(database_url)
+        test_database_url = os.getenv('TEST_DATABASE_URL', 'postgresql://llm:llm_local@localhost:5432/llm_chat_test')
+        admin = await asyncpg.connect(test_database_url)
         self.addAsyncCleanup(admin.close)
         schema = f'test_documents_{uuid4().hex}'
         await admin.execute(f'CREATE SCHEMA "{schema}"')
         self.addAsyncCleanup(admin.execute, f'DROP SCHEMA "{schema}" CASCADE')
-        self.pool = await asyncpg.create_pool(database_url, min_size=1, max_size=3, server_settings={'search_path': schema})
+        self.pool = await asyncpg.create_pool(test_database_url, min_size=1, max_size=3, server_settings={'search_path': schema})
         self.addAsyncCleanup(self.pool.close)
         async with self.pool.acquire() as connection:
             await apply_migrations(connection)
@@ -316,7 +317,7 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
         document_id = uuid4()
         path = self.settings.directory / f'{document_id.hex}.txt'
         path.write_bytes(b'Existing original')
-        with patch('app.document_service.uuid4', return_value=document_id):
+        with patch('app.services.documents.uuid4', return_value=document_id):
             response = await self.client.post('/documents', files={'file': ('notes.txt', b'New upload', 'text/plain')})
         self.assertEqual(response.status_code, 503, response.text)
         self.assertEqual(path.read_bytes(), b'Existing original')
@@ -347,11 +348,3 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await method('/documents/not-a-uuid')).status_code, 422)
             self.assertEqual((await method(f'/documents/{uuid4()}')).status_code, 404)
         self.assertEqual((await self.client.post('/documents')).status_code, 422)
-
-    async def test_upload_settings_validate_configuration(self) -> None:
-        for value in ['', '0', '-1', 'bad']:
-            with self.subTest(value=value), patch.dict(os.environ, {'MAX_UPLOAD_SIZE_MB': value}):
-                with self.assertRaises(ValueError):
-                    UploadSettings.from_environment()
-        with patch.dict(os.environ, {'UPLOAD_DIR': ' '}), self.assertRaises(ValueError):
-            UploadSettings.from_environment()

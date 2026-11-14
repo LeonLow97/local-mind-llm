@@ -21,6 +21,31 @@ function liveResponse() {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('streaming chat API', () => {
+  it('streams source metadata before tokens and sends the selected scope', async () => {
+    const live = liveResponse()
+    const fetch = vi.fn().mockResolvedValue(live.response)
+    vi.stubGlobal('fetch', fetch)
+    const update = vi.fn()
+    const sources = [{ citation: 1, chunk_id: 'chunk-id', document_id: 'doc-id', filename: '中文.md', chunk_index: 0, score: 0.9, metadata: { file_type: 'md' } }]
+    const result = streamReply('conversation-id', 'What words?', new AbortController().signal, update, ['doc-id'], 'deepseek-r1:8b')
+    live.push(frame({ type: 'sources', sources }))
+    await vi.waitFor(() => expect(update).toHaveBeenCalledWith({ type: 'sources', sources }))
+    live.push(frame({ type: 'content', text: '你好 [1]' }) + frame(done))
+    await expect(result).resolves.toEqual(done)
+    expect(JSON.parse(fetch.mock.calls[0]![1].body).document_ids).toEqual(['doc-id'])
+    expect(JSON.parse(fetch.mock.calls[0]![1].body).model).toBe('deepseek-r1:8b')
+  })
+
+  it('preserves an empty document scope and rejects malformed source events', async () => {
+    const live = liveResponse()
+    const fetch = vi.fn().mockResolvedValue(live.response)
+    vi.stubGlobal('fetch', fetch)
+    const result = streamReply('conversation-id', 'Hello', new AbortController().signal, vi.fn(), [])
+    live.push('event: sources\ndata: {"type":"sources","sources":[{"filename":"bad"}]}\n\n')
+    await expect(result).rejects.toThrow('invalid chat stream')
+    expect(JSON.parse(fetch.mock.calls[0]![1].body).document_ids).toEqual([])
+  })
+
   it('posts JSON and delivers split thinking and content frames progressively', async () => {
     const live = liveResponse()
     const fetch = vi.fn().mockResolvedValue(live.response)

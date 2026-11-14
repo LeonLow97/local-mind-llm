@@ -8,7 +8,8 @@ from pathlib import Path
 
 import asyncpg
 
-from .database import database_url
+from app.database import get_database_url
+
 
 MIGRATIONS_DIRECTORY = Path(__file__).resolve().parent.parent / "migrations"
 MIGRATION_LOCK = 0x4C4C4D43484154
@@ -86,7 +87,7 @@ async def apply_migrations(
 
 
 async def main() -> None:
-    connection = await asyncpg.connect(database_url(), timeout=5)
+    connection = await asyncpg.connect(get_database_url(), timeout=5)
     try:
         await apply_migrations(connection)
     finally:

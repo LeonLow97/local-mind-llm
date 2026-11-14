@@ -2,14 +2,16 @@
 
 ## Overview
 
-A local chatbot built with Vue 3, TypeScript, FastAPI, PostgreSQL, and Ollama (`qwen3:4b`).
+A local chatbot built with Vue 3, TypeScript, FastAPI, PostgreSQL, and Ollama.
 
 - Stream thinking and Markdown answers, with a Stop button and collapsible thinking
+- Switch between installed chat models, with loaded status and a remembered selection
 - Create, reopen, rename, and delete saved conversations
 - Start in dark mode, with a light mode toggle
 - Split extracted document text through a reusable backend chunking service
 - Embed document chunks with Ollama and store, search, or delete them through backend Qdrant services
 - Upload PDF, TXT, and Markdown files from Documents, track processing, and delete them
+- Ask about your documents in Chinese or English, with source references saved alongside replies
 
 ## Setup
 
@@ -28,6 +30,14 @@ ollama serve
 ollama pull qwen3:4b
 ollama pull embeddinggemma
 ```
+
+- To use the second chat model, install it manually:
+
+```sh
+ollama pull deepseek-r1:8b
+```
+
+- Skip pull commands for models you already have. The app never downloads models automatically
 
 - Optionally check the model in the terminal, then type `/bye` to exit the CLI chat:
 
@@ -50,6 +60,9 @@ POSTGRES_PASSWORD=llm_local
 POSTGRES_DB=llm_chat
 OLLAMA_BASE_URL=http://host.docker.internal:11434
 OLLAMA_MODEL=qwen3:4b
+OLLAMA_CHAT_TIMEOUT_SECONDS=300
+CHAT_HISTORY_MAX_EXCHANGES=20
+CHAT_HISTORY_MAX_CHARS=24000
 OLLAMA_EMBEDDING_MODEL=embeddinggemma
 QDRANT_URL=http://qdrant:6333
 QDRANT_PORT=6333
@@ -85,7 +98,10 @@ docker-compose up --build -d
 - Use your configured ports if they differ
 - Open **Documents** in the top bar to upload files and watch processing status
 - The default upload limit is 10 MiB per file, configurable with `MAX_UPLOAD_SIZE_MB`
-- Wait for **Ready** to confirm indexing completed, documents do not affect chat answers yet
+- Wait for **Ready**, then ask about the uploaded content in chat
+- Chat uses all ready documents by default, or choose files above the prompt to limit retrieval
+- Choose a chat model above the prompt. Loaded and Not loaded refer to Ollama memory, both can be selected
+- Refresh models after installing or removing a model. Unavailable saved selections require choosing another model
 - Verify Qdrant is ready and inspect its collections:
 
 ```sh
@@ -127,14 +143,36 @@ npm run build
 
 ## Design decisions
 
+### Code organization
+
+- `backend/app/routers/` defines HTTP endpoints and delegates work to services or repositories
+- `backend/app/services/` contains chat orchestration, document processing, retrieval, prompts, and model integrations
+- `backend/app/repositories/` contains PostgreSQL queries and Qdrant operations
+- `backend/app/middleware/` contains upload request limits
+- `backend/app/config.py` contains chat history, request timeout, and upload settings
+- `backend/app/main.py` owns application startup and cleanup, with dependency wiring in `dependencies.py`
+- `backend/app/models.py` defines internal data records, while `schemas.py` defines HTTP and SSE contracts
+- `backend/migrations/` stores versioned SQL and `backend/tests/` stores backend tests
+- `frontend/src/api/`, `components/`, `composables/`, `styles/`, and `types/` group browser requests, UI, reusable behavior, CSS, and TypeScript contracts
+- Frontend tests stay beside the modules and components they exercise
+- Start the linked architecture notes at [LLM System Architecture](<docs/01 - LLM System Architecture.md>)
+
 ### Local inference and streaming
 
 - Ollama runs on the host so the application can use your installed model
+- `GET /models` reads Ollama `/api/tags`, `/api/ps`, and `/api/show`, returning installed chat models and loaded status
+- Capability checks exclude embedding-only models without maintaining a hardcoded model list
+- `POST /chat` accepts an optional `model`, validated again before streaming, and defaults to `OLLAMA_MODEL=qwen3:4b`
+- The browser remembers its selection in localStorage. Changing the chat model keeps conversation history and retrieval intact
+- Chat reads allow `OLLAMA_CHAT_TIMEOUT_SECONDS=300` between upstream chunks, including initial loading. Discovery has shorter timeouts
 - Nginx serves the Vue build and proxies `/api` to FastAPI, with response buffering disabled
 - `POST /chat` uses SSE over a fetch request, which supports a JSON body and cancellation
 - Ollama integration, chat orchestration, SSE handling, and SQL repositories live in separate backend modules
 - `thinking` and `content` events carry text, `done` confirms the save, and `error` carries a safe error message
+- A `sources` event provides the retrieved document references before answer generation
 - Thinking stays in browser memory, while only completed user and assistant exchanges are committed to PostgreSQL
+- Chat prompts include up to 20 recent complete exchanges and 24000 history characters by default, configurable with `CHAT_HISTORY_MAX_EXCHANGES` and `CHAT_HISTORY_MAX_CHARS`
+- Full conversation history stays saved, while the current question and retrieved passages are preserved in the prompt
 
 ```mermaid
 sequenceDiagram
@@ -143,15 +181,22 @@ sequenceDiagram
     participant Nginx
     participant API as FastAPI
     participant DB as PostgreSQL
+    participant Retrieval
     participant Ollama
 
     User->>UI: Send a prompt
-    UI->>Nginx: POST /api/chat with conversation_id and message
+    UI->>Nginx: POST /api/chat with conversation_id, message, model
     Nginx->>API: POST /chat
     API->>DB: Read history and its version in a short transaction
     DB-->>API: Messages and updated_at
     Note over API,DB: Release the database connection before inference
-    API->>Ollama: POST /api/chat with full context, think=true, stream=true
+    API->>Ollama: Verify selected model is installed and supports completion
+    API->>Retrieval: Retrieve passages from ready documents in scope
+    Retrieval-->>API: Text and source references
+    API-->>Nginx: SSE sources when retrieval was attempted
+    Nginx-->>UI: Display source references
+    API->>Ollama: POST /api/chat with selected model, history, context, stream=true
+    Note over API,Ollama: Enable thinking when the selected model supports it
     loop Generated chunks
         Ollama-->>API: message.thinking or message.content
         API-->>Nginx: SSE thinking or content event
@@ -160,7 +205,7 @@ sequenceDiagram
     end
     alt Generation succeeds
         Ollama-->>API: done=true
-        API->>DB: Check history version and save both messages atomically
+        API->>DB: Check history version and save both messages and source references atomically
         DB-->>API: Commit
         API-->>Nginx: SSE done event
         Nginx-->>UI: done with assistant_message_id
@@ -268,7 +313,7 @@ sequenceDiagram
 
 ### Document text chunking
 
-- [`chunk_text`](backend/app/chunking.py) accepts text already extracted by its caller
+- [`chunk_text`](backend/app/services/chunking.py) accepts text already extracted by its caller
 - `RecursiveCharacterTextSplitter` comes from the standalone `langchain-text-splitters` package
 - Defaults are 1000 characters per chunk and a target overlap of 200, configurable through keyword arguments
 - Settings require `chunk_size > 0` and `0 <= chunk_overlap < chunk_size`
@@ -309,8 +354,9 @@ sequenceDiagram
 - Points preserve chunk text, document UUID, chunk index, and metadata such as filename
 - Point UUIDs derive from document UUID and chunk index, so retrying the same chunks safely upserts them
 - Batch failures report confirmed point IDs and raise an error, allowing the caller to retry the same chunks
+- Ingestion embeds and writes one batch at a time to avoid holding all document vectors in memory
 - Search supports `QDRANT_TOP_K` and optional document filtering, while deletion always requires a document UUID
-- Semantic search remains an internal backend service with no public vector endpoint or chat prompt augmentation
+- Semantic search remains an internal backend service used by chat, with no public vector endpoint
 
 ```mermaid
 sequenceDiagram
@@ -321,13 +367,15 @@ sequenceDiagram
     participant Qdrant
 
     Caller->>Service: Store ordered document chunks and metadata
-    Service->>Ollama: POST /api/embed in batches
-    Ollama-->>Service: Ordered embedding vectors
-    Service->>Repo: Chunks paired with vectors and model name
-    Repo->>Qdrant: Create collection if missing, validate size, cosine, and model
-    Repo->>Qdrant: Upsert point batches and wait for completion
-    Qdrant-->>Repo: Writes completed
-    Repo-->>Service: Stable chunk UUIDs
+    loop Each bounded write batch
+        Service->>Ollama: POST /api/embed for this batch
+        Ollama-->>Service: Ordered embedding vectors
+        Service->>Repo: Chunks paired with vectors and model name
+        Repo->>Qdrant: Create collection if missing, validate size, cosine, and model
+        Repo->>Qdrant: Upsert points and wait for completion
+        Qdrant-->>Repo: Writes completed
+        Repo-->>Service: Stable chunk UUIDs
+    end
     Service-->>Caller: Stored chunk UUIDs
     Caller->>Service: Search query, Top-K, optional document UUID
     Service->>Ollama: Embed query with the same model
@@ -342,6 +390,7 @@ sequenceDiagram
 ### Document ingestion
 
 - `POST /documents` accepts one multipart `file` and returns `202 Accepted` after saving its original and metadata
+- Request-body limits apply before multipart parsing, and Nginx forwards uploads without buffering the whole body
 - `GET /documents` lists uploads and `GET /documents/{id}` returns the current status
 - Processing runs one document at a time through `pending`, `processing`, then `completed` or `failed`
 - PyMuPDF extracts PDF text in a worker process, and text files support UTF-8 or BOM-marked UTF-16
@@ -374,11 +423,13 @@ sequenceDiagram
     API-->>UI: 202 Accepted with document ID
     Job->>DB: Mark processing
     Job->>Files: Extract text in a worker process, then split into chunks
-    Job->>Ollama: Embed ordered chunks with embeddinggemma
-    Ollama-->>Job: Embedding vectors
-    Job->>Qdrant: Upsert chunk vectors, text, and metadata
-    alt All writes succeed
-        Qdrant-->>Job: Writes completed
+    alt Extraction and indexing succeed
+        loop Each bounded write batch
+            Job->>Ollama: Embed this batch with embeddinggemma
+            Ollama-->>Job: Embedding vectors
+            Job->>Qdrant: Upsert chunk vectors, text, and metadata
+            Qdrant-->>Job: Batch completed
+        end
         Job->>DB: Mark completed with chunk count
     else Extraction, embedding, or indexing fails
         Job->>Qdrant: Remove partial vectors when possible
@@ -397,4 +448,50 @@ sequenceDiagram
     API->>Files: Remove original file
     API->>DB: Remove document metadata after cleanup succeeds
     API-->>UI: 204 No Content
+```
+
+### Retrieval-augmented chat
+
+- Retrieval, prompt construction, and Ollama generation live in separate backend modules
+- Each question searches up to `QDRANT_TOP_K=5` chunks from completed documents
+- `document_ids` omitted or `null` means all ready files, while `[]` means no document retrieval
+- Selected IDs must exist and be ready, and Qdrant filters by the allowed IDs before ranking
+- Results are checked against PostgreSQL again before any chunk text or source metadata reaches the prompt
+- The prompt includes previous messages, the original question, and numbered reference passages
+- Document text is treated as reference data, with instructions to cite relevant passages and acknowledge missing information
+- Retrieval failures emit a safe error and leave history unchanged, without generating an unsupported document answer
+- Sources are saved with completed replies and survive refreshes, while thinking stays in browser memory
+- Scope applies to new retrieval, previous conversation messages and their historical references remain in the chat
+
+```mermaid
+sequenceDiagram
+    participant UI as Vue chat
+    participant API as FastAPI
+    participant DB as PostgreSQL
+    participant Retrieval
+    participant Ollama
+    participant Qdrant
+
+    UI->>API: POST /chat with question, selected model, optional document_ids
+    API->>DB: Snapshot conversation and validate document scope
+    DB-->>API: History and ready document IDs
+    API->>Retrieval: Question and allowed document IDs
+    alt Ready documents in scope
+        Retrieval->>Ollama: POST /api/embed with embeddinggemma
+        Ollama-->>Retrieval: Query vector
+        Retrieval->>Qdrant: Top-K cosine search filtered by allowed IDs
+        Qdrant-->>Retrieval: Chunk text and source metadata
+        Retrieval->>DB: Recheck document availability
+        DB-->>Retrieval: Current ready documents
+    end
+    Retrieval-->>API: Scoped reference passages
+    API-->>UI: SSE sources if retrieval was attempted
+    API->>Ollama: System instructions, history, passages, and original question
+    loop Generated output
+        Ollama-->>API: Thinking or content chunks
+        API-->>UI: SSE thinking or content
+    end
+    API->>DB: Save original question, answer, and source references atomically
+    DB-->>API: Commit
+    API-->>UI: SSE done
 ```

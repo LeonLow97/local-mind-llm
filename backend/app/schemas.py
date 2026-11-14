@@ -1,11 +1,11 @@
 from datetime import datetime
-from typing import Annotated
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .models import DocumentStatus
+from app.models import DocumentStatus
+
 
 ConversationTitle = Annotated[
     str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=120)
@@ -14,10 +14,23 @@ ConversationTitle = Annotated[
 
 class ChatRequest(BaseModel):
     conversation_id: UUID
+    model: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=200)] | None = None
+    document_ids: Annotated[list[UUID], Field(max_length=100)] | None = None
     message: Annotated[
         str,
         StringConstraints(strict=True, strip_whitespace=True, min_length=1),
     ]
+
+
+class ChatModelResponse(BaseModel):
+    name: str
+    installed: bool = True
+    loaded: bool
+
+
+class ModelsResponse(BaseModel):
+    models: list[ChatModelResponse]
+    default_model: str
 
 
 class ThinkingEvent(BaseModel):
@@ -41,7 +54,24 @@ class ErrorEvent(BaseModel):
     status_code: int
 
 
-ChatEvent = ThinkingEvent | ContentEvent | DoneEvent | ErrorEvent
+class SourceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    citation: int
+    chunk_id: UUID
+    document_id: UUID
+    filename: str
+    chunk_index: int
+    score: float
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class SourcesEvent(BaseModel):
+    type: Literal["sources"] = "sources"
+    sources: list[SourceResponse]
+
+
+ChatEvent = ThinkingEvent | ContentEvent | DoneEvent | ErrorEvent | SourcesEvent
 
 
 class ConversationCreate(BaseModel):
@@ -69,6 +99,7 @@ class MessageResponse(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     created_at: datetime
+    sources: list[SourceResponse] = Field(default_factory=list)
 
 
 class DocumentResponse(BaseModel):

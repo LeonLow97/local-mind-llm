@@ -9,17 +9,19 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 
-from app.dependencies import get_ollama_client, get_pool
+from app.dependencies import get_database_pool, get_ollama_client, get_retrieval_service
 from app.main import app, lifespan
-from app.repositories import ConversationRepository
+from app.repositories.conversations import ConversationRepository
+from app.repositories.documents import DocumentRepository
+from app.services.retrieval import RetrievalService
 
 
 class ChatTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.database_url = os.getenv(
+        self.test_database_url = os.getenv(
             "TEST_DATABASE_URL", "postgresql://llm:llm_local@localhost:5432/llm_chat_test"
         )
-        self.pool = await asyncpg.create_pool(self.database_url, min_size=1, max_size=5)
+        self.pool = await asyncpg.create_pool(self.test_database_url, min_size=1, max_size=5)
         self.owned_ids: list[UUID] = []
         self.addAsyncCleanup(self.pool.close)
         self.addAsyncCleanup(self.clean_conversations)
@@ -32,8 +34,17 @@ class ChatTestCase(unittest.IsolatedAsyncioTestCase):
         self.ollama_failure: type[httpx.RequestError] | None = None
         self.before_reply: Callable[[], Awaitable[None]] | None = None
         self.ollama_stream: httpx.AsyncByteStream | None = None
+        self.installed_models = ["qwen3:4b", "deepseek-r1:8b", "another-local-model", "embeddinggemma:latest"]
+        self.loaded_models = ["qwen3:4b"]
 
         async def handle_ollama(request: httpx.Request) -> httpx.Response:
+            if request.url.path in ("/api/tags", "/api/ps"):
+                names = self.installed_models if request.url.path == "/api/tags" else self.loaded_models
+                return httpx.Response(200, json={"models": [{"name": name} for name in names]})
+            if request.url.path == "/api/show":
+                name = json.loads(request.content)["model"]
+                capabilities = ["embedding"] if name == "embeddinggemma:latest" else ["completion", "thinking"]
+                return httpx.Response(200, json={"capabilities": capabilities})
             self.ollama_requests.append(request)
             if self.before_reply:
                 await self.before_reply()
@@ -59,7 +70,11 @@ class ChatTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(ollama_client.aclose)
         app.dependency_overrides[get_ollama_client] = lambda: ollama_client
-        app.dependency_overrides[get_pool] = lambda: self.pool
+        app.dependency_overrides[get_database_pool] = lambda: self.pool
+        vectors = AsyncMock()
+        vectors.search.return_value = []
+        self.retriever = RetrievalService(DocumentRepository(self.pool), vectors)
+        app.dependency_overrides[get_retrieval_service] = lambda: self.retriever
         self.addCleanup(app.dependency_overrides.clear)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
         self.addAsyncCleanup(self.client.aclose)
@@ -109,6 +124,17 @@ class ChatTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ChatTests(ChatTestCase):
+    async def test_inference_uses_bounded_recent_history_without_removing_saved_messages(self) -> None:
+        await self.chat('First question')
+        await self.chat('Second question')
+        with patch.dict(os.environ, {'CHAT_HISTORY_MAX_EXCHANGES': '1'}):
+            await self.chat('Current question')
+        messages = json.loads(self.ollama_requests[-1].content)['messages']
+        self.assertEqual([message['content'] for message in messages[1:]], [
+            'Second question', 'A load balancer distributes traffic.', 'Current question',
+        ])
+        self.assertEqual(len(await self.history()), 6)
+
     async def test_openapi_documents_the_streaming_response(self) -> None:
         response = await self.client.get("/openapi.json")
         self.assertEqual(response.status_code, 200, response.text)
@@ -139,10 +165,12 @@ class ChatTests(ChatTestCase):
                 upstream = self.ollama_requests[-1]
                 self.assertEqual(upstream.method, "POST")
                 self.assertEqual(str(upstream.url), "http://ollama.test:11434/api/chat")
-                self.assertEqual(json.loads(upstream.content), {
-                    "model": "qwen3:4b", "messages": [{"role": "user", "content": message.strip()}],
-                    "think": True, "stream": True,
-                })
+                payload = json.loads(upstream.content)
+                self.assertEqual(payload["model"], "qwen3:4b")
+                self.assertIs(payload["think"], True)
+                self.assertIs(payload["stream"], True)
+                self.assertEqual(payload["messages"][0]["role"], "system")
+                self.assertEqual(payload["messages"][1:], [{"role": "user", "content": message.strip()}])
                 events = self.events(response)
                 self.assertEqual("".join(event["text"] for event in events if event["type"] == "content"),
                                  "A load balancer distributes traffic.")
@@ -200,7 +228,7 @@ class ChatTests(ChatTestCase):
         self.assertEqual((await self.chat("First question")).status_code, 200)
         self.ollama_body = b'{"message":{"content":"Second answer"}}'
         self.assertEqual((await self.chat("Second question")).status_code, 200)
-        self.assertEqual(json.loads(self.ollama_requests[-1].content)["messages"], [
+        self.assertEqual(json.loads(self.ollama_requests[-1].content)["messages"][1:], [
             {"role": "user", "content": "First question"},
             {"role": "assistant", "content": "A load balancer distributes traffic."},
             {"role": "user", "content": "Second question"},
@@ -222,7 +250,7 @@ class ChatTests(ChatTestCase):
         other = await self.create_conversation("Another chat")
         await self.chat("Only in first")
         await self.chat("Only in second", other)
-        self.assertEqual(json.loads(self.ollama_requests[-1].content)["messages"], [
+        self.assertEqual(json.loads(self.ollama_requests[-1].content)["messages"][1:], [
             {"role": "user", "content": "Only in second"}
         ])
         self.assertNotIn("Only in second", str(await self.history()))
@@ -281,6 +309,37 @@ class ChatTests(ChatTestCase):
             self.assertEqual((await self.chat("Hello")).status_code, 200)
         self.assertEqual(json.loads(self.ollama_requests[-1].content)["model"], "another-local-model")
 
+    async def test_switch_models_keeps_history_and_accepts_unloaded_model(self) -> None:
+        for model in ["qwen3:4b", "deepseek-r1:8b"]:
+            self.ollama_body = json.dumps({"message": {"thinking": f"Thinking with {model}", "content": f"Answer from {model}"}}).encode()
+            response = await self.client.post("/chat", json={
+                "conversation_id": self.conversation_id, "message": f"Question for {model}", "model": model,
+                "document_ids": [],
+            })
+            events = self.events(response)
+            self.assertEqual([event["type"] for event in events], ["thinking", "content", "done"])
+            payload = json.loads(self.ollama_requests[-1].content)
+            self.assertEqual(payload["model"], model)
+            self.assertTrue(payload["think"])
+        self.assertEqual(len(payload["messages"]), 4)
+        history = await self.history()
+        self.assertEqual(len(history), 4)
+        self.assertNotIn("Thinking with", str(history))
+
+    async def test_unavailable_and_embedding_models_do_not_start_generation_or_save(self) -> None:
+        for model in ["not-installed", "embeddinggemma:latest"]:
+            response = await self.client.post("/chat", json={
+                "conversation_id": self.conversation_id, "message": "Hello", "model": model,
+            })
+            self.assertEqual(response.status_code, 400, response.text)
+        for model in ["", "  ", 123, [], "x" * 201]:
+            response = await self.client.post("/chat", json={
+                "conversation_id": self.conversation_id, "message": "Hello", "model": model,
+            })
+            self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.ollama_requests, [])
+        self.assertEqual(await self.history(), [])
+
     async def test_upstream_http_failures(self) -> None:
         self.ollama_body = b'{"error":"private upstream failure details"}'
         for status in [302, 400, 404, 429, 500, 503]:
@@ -327,7 +386,7 @@ class ChatTests(ChatTestCase):
     async def test_database_failure_rolls_back_both_messages(self) -> None:
         save_exchange = ConversationRepository.save_exchange
 
-        async def invalid_exchange(repository, conversation_id, version, prompt, reply, first_message):
+        async def invalid_exchange(repository, conversation_id, version, prompt, reply, first_message, **kwargs):
             return await save_exchange(repository, conversation_id, version, prompt, None, first_message)
 
         with patch.object(ConversationRepository, "save_exchange", new=invalid_exchange):
@@ -365,7 +424,7 @@ class ChatTests(ChatTestCase):
     async def test_client_lifespan(self) -> None:
         qdrant = AsyncMock()
         with patch.dict(os.environ, {
-            "OLLAMA_BASE_URL": "http://localhost:12345/", "DATABASE_URL": self.database_url
+            "OLLAMA_BASE_URL": "http://localhost:12345/", "DATABASE_URL": self.test_database_url
         }), patch("app.main.create_qdrant_client", return_value=qdrant):
             async with lifespan(app):
                 client = app.state.ollama_client

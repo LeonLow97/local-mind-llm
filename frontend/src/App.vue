@@ -1,27 +1,37 @@
 <script setup lang="ts">
-import { nextTick, ref, watchEffect } from 'vue'
+import { computed, nextTick, ref, watch, watchEffect } from 'vue'
 import AppIcon from './components/AppIcon.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ChatHistory from './components/ChatHistory.vue'
 import ConversationSidebar from './components/ConversationSidebar.vue'
 import DocumentsPanel from './components/DocumentsPanel.vue'
+import DocumentScope from './components/DocumentScope.vue'
+import ModelSelector from './components/ModelSelector.vue'
 import { useConversations } from './composables/useConversations'
+import { useModels } from './composables/useModels'
 
 const {
   conversations, messages, selectedId, sendingId, isLoading, isMutating, isSending, error, title,
   composerBusy, waitingForReply, selectConversation, newConversation, removeConversation,
   renameConversation, sendMessage, stopGeneration, retry,
 } = useConversations()
+const { models, selectedModel, currentModel, loading: modelsLoading, error: modelsError, ready: modelReady, refresh: refreshModels } = useModels()
+const modelLoadingLabel = computed(() => currentModel.value?.loaded
+  ? 'Preparing response…' : `Loading ${selectedModel.value}… This can take a moment.`)
+watch(isSending, (sending, wasSending) => {
+  if (wasSending && !sending) void refreshModels()
+})
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
 const historyDialog = ref<HTMLDialogElement | null>(null)
 const drawerOpen = ref(false)
 const isDark = ref(true)
 const showingDocuments = ref(false)
+const documentScope = ref<string[] | null>(null)
 
 watchEffect(() => {
   document.documentElement.dataset.theme = isDark.value ? 'dark' : 'light'
   document.querySelector('meta[name="theme-color"]')?.setAttribute(
-    'content', isDark.value ? '#181c19' : '#fcfcfa',
+    'content', isDark.value ? '#212121' : '#ffffff',
   )
 })
 
@@ -59,6 +69,10 @@ async function selectChat(id: string) {
 async function toggleDocuments() {
   if (!showingDocuments.value) await stopGeneration('navigation')
   showingDocuments.value = !showingDocuments.value
+}
+
+function sendPrompt(content: string) {
+  if (modelReady.value) void sendMessage(content, documentScope.value, selectedModel.value)
 }
 </script>
 
@@ -100,15 +114,26 @@ async function toggleDocuments() {
               <AppIcon :name="suggestion.icon" /><span>{{ suggestion.title }}</span>
             </button>
           </div>
+          <div class="welcome-documents">
+            <div class="welcome-documents-copy">
+              <strong>Want to ask about your own files?</strong>
+              <span>Upload a PDF, text, or Markdown file to get started.</span>
+            </div>
+            <button class="welcome-documents-button" type="button" @click="toggleDocuments">
+              <AppIcon name="book" /><span>Upload documents</span><AppIcon name="arrow-right" />
+            </button>
+          </div>
         </section>
-        <ChatHistory v-else :messages="messages" :loading="waitingForReply" />
+        <ChatHistory v-else :messages="messages" :loading="waitingForReply" :loading-label="modelLoadingLabel" />
 
         <div class="chat-bottom">
           <div v-if="error" class="chat-error">
             <p role="alert">{{ error }}</p>
-            <button type="button" :disabled="composerBusy" @click="retry">Retry</button>
+            <button type="button" :disabled="composerBusy" @click="retry(documentScope, selectedModel || undefined)">Retry</button>
           </div>
-          <ChatComposer ref="composer" :loading="composerBusy" :generating="isSending" @send="sendMessage" @stop="stopGeneration()" />
+          <ModelSelector v-model:selected-model="selectedModel" :models="models" :loading="modelsLoading" :error="modelsError" :disabled="isSending" @refresh="refreshModels" />
+          <DocumentScope v-model="documentScope" :disabled="composerBusy" />
+          <ChatComposer ref="composer" :loading="composerBusy || !modelReady" :generating="isSending" @send="sendPrompt" @stop="stopGeneration()" />
         </div>
       </div>
     </main>

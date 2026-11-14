@@ -53,11 +53,19 @@ function server(initial: Conversation[] = [], initialMessages: ChatMessage[] = [
   let listError = false
   let renameError = false
   let onHistory: ((id: string, signal?: AbortSignal | null) => Promise<Response>) | undefined
+  let onList: ((signal?: AbortSignal | null) => Promise<Response>) | undefined
+  let modelNames = ['qwen3:4b', 'deepseek-r1:8b']
+  let modelsError = false
   const fetch = vi.fn(async (url: string, options: RequestInit = {}) => {
     const path = new URL(url).pathname
     const method = options.method || 'GET'
+    if (path === '/models') return modelsError ? json({ detail: 'Ollama is unavailable.' }, 503) : json({
+      models: modelNames.map((name) => ({ name, installed: true, loaded: name === 'qwen3:4b' })),
+      default_model: 'qwen3:4b',
+    })
     if (path === '/documents' && method === 'GET') return json([])
     if (path === '/conversations' && method === 'GET') {
+      if (onList) return onList(options.signal)
       if (listError) throw new TypeError('Failed to fetch')
       return json([...conversations].sort((a, b) => b.updated_at.localeCompare(a.updated_at)))
     }
@@ -107,10 +115,13 @@ function server(initial: Conversation[] = [], initialMessages: ChatMessage[] = [
   vi.stubGlobal('fetch', fetch)
   return {
     conversations, histories, fetch,
+    setModels: (names: string[]) => { modelNames = names },
+    setModelsError: (value: boolean) => { modelsError = value },
     setChat: (handler: NonNullable<typeof onChat>) => { onChat = handler },
     setListError: (value: boolean) => { listError = value },
     setRenameError: (value: boolean) => { renameError = value },
     setHistory: (handler: NonNullable<typeof onHistory>) => { onHistory = handler },
+    setList: (handler: NonNullable<typeof onList>) => { onList = handler },
     chatCalls: () => fetch.mock.calls.filter(([url]) => new URL(url).pathname === '/chat'),
   }
 }
@@ -167,6 +178,82 @@ afterEach(() => {
 })
 
 describe('persistent chat UI', () => {
+  it('selects an unloaded model, shows loading feedback, and remembers it across refreshes', async () => {
+    const api = server([conversation(firstId)])
+    const live = liveResponse()
+    api.setChat(async () => live.response)
+    let root = mount()
+    await ready(root)
+    const select = root.querySelector<HTMLSelectElement>('#chat-model')!
+    expect(select.textContent).toContain('deepseek-r1:8b · Not loaded')
+    select.value = 'deepseek-r1:8b'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    enter(await enterPrompt(root, 'Hello'))
+    await vi.waitFor(() => expect(api.chatCalls()).toHaveLength(1))
+    expect(JSON.parse(api.chatCalls()[0]![1]!.body as string).model).toBe('deepseek-r1:8b')
+    expect(root.querySelector('.pending-message')?.textContent).toContain('Loading deepseek-r1:8b')
+    expect(select.disabled).toBe(true)
+    live.push({ type: 'thinking', text: 'Consider this' })
+    await vi.waitFor(() => expect(root.querySelector('.pending-message')?.textContent).toContain('Thinking'))
+    live.push({ type: 'content', text: 'Hello there' })
+    await vi.waitFor(() => expect(root.querySelector('.pending-message')?.textContent).toContain('Writing'))
+    app!.unmount()
+    app = undefined
+    document.body.replaceChildren()
+    root = mount()
+    await ready(root)
+    expect(root.querySelector<HTMLSelectElement>('#chat-model')?.value).toBe('deepseek-r1:8b')
+  })
+
+  it('does not silently replace a saved model that is no longer installed', async () => {
+    localStorage.setItem('local.selectedModel', 'missing-model')
+    server([conversation(firstId)])
+    const root = mount()
+    await ready(root)
+    expect(root.querySelector('#model-status')?.textContent).toContain('no longer installed')
+    expect(root.querySelector<HTMLButtonElement>('.send-button')?.disabled).toBe(true)
+    const select = root.querySelector<HTMLSelectElement>('#chat-model')!
+    select.value = 'qwen3:4b'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await enterPrompt(root, 'Hello')
+    expect(root.querySelector<HTMLButtonElement>('.send-button')?.disabled).toBe(false)
+  })
+
+  it('recovers model discovery failures and handles an empty model list', async () => {
+    const api = server([conversation(firstId)])
+    api.setModelsError(true)
+    const root = mount()
+    await ready(root)
+    expect(root.querySelector('#model-status')?.textContent).toContain('Ollama is unavailable')
+    expect(root.querySelector<HTMLSelectElement>('#chat-model')?.disabled).toBe(true)
+    api.setModelsError(false)
+    api.setModels([])
+    root.querySelector<HTMLButtonElement>('.model-refresh')!.click()
+    await vi.waitFor(() => expect(root.querySelector('#model-status')?.textContent).toContain('No installed chat models'))
+    api.setModels(['custom-chat:latest'])
+    root.querySelector<HTMLButtonElement>('.model-refresh')!.click()
+    await vi.waitFor(() => expect(root.querySelector('#model-status')?.textContent).toContain('Models refreshed'))
+    expect(root.querySelector<HTMLSelectElement>('#chat-model')?.value).toBe('custom-chat:latest')
+  })
+
+  it('uses the current document scope when retrying a retrieval failure', async () => {
+    const api = server([conversation(firstId)])
+    api.setChat(async () => json({ detail: 'Document search is unavailable.' }, 503))
+    const root = mount()
+    await ready(root)
+    enter(await enterPrompt(root, 'What words did I learn?'))
+    await vi.waitFor(() => expect(root.querySelector('.chat-error')?.textContent).toContain('Document search'))
+    root.querySelectorAll<HTMLInputElement>('.document-scope input[type="radio"]')[2]!.click()
+    await nextTick()
+    api.setChat(async () => json({ reply: 'Document search is disabled for this reply.' }))
+    root.querySelector<HTMLButtonElement>('.chat-error button')!.click()
+    await vi.waitFor(() => expect(api.chatCalls()).toHaveLength(2))
+    const body = JSON.parse(api.chatCalls()[1]![1]!.body as string)
+    expect(body.document_ids).toEqual([])
+    await vi.waitFor(() => expect(root.querySelector('.chat-error')).toBeNull())
+  })
+
   it('preserves the chat and prompt draft while visiting documents', async () => {
     server([conversation(firstId)], [message(firstId, 'Saved history')])
     const root = mount()
@@ -306,7 +393,7 @@ describe('persistent chat UI', () => {
     await vi.waitFor(() => expect(contents(root)).toEqual(['What is a load balancer?', 'A reply from the server.']))
     const id = api.conversations[0]!.id
     expect(JSON.parse(api.chatCalls()[0]![1]!.body as string)).toEqual({
-      conversation_id: id, message: 'What is a load balancer?',
+      conversation_id: id, message: 'What is a load balancer?', model: 'qwen3:4b',
     })
     await vi.waitFor(() => expect(root.querySelector('h1')?.textContent).toBe('What is a load balancer?'))
     expect(api.histories.get(id)).toHaveLength(2)
@@ -320,7 +407,7 @@ describe('persistent chat UI', () => {
     await ready(root)
     const input = await enterPrompt(root, 'Hello')
     enter(input)
-    await vi.waitFor(() => expect(root.querySelector('.pending-message')?.textContent).toContain('Thinking'))
+    await vi.waitFor(() => expect(root.querySelector('.pending-message')?.textContent).toContain('Preparing response'))
     await enterPrompt(root, 'Next question')
     enter(input)
     expect(input.value).toBe('Next question')
@@ -394,6 +481,9 @@ describe('persistent chat UI', () => {
     await ready(root)
     enter(await enterPrompt(root, 'Explain'))
     await vi.waitFor(() => expect(api.chatCalls()).toHaveLength(1))
+    const sources = [{ citation: 1, chunk_id: 'chunk-id', document_id: 'doc-id', filename: '中文词汇.md', chunk_index: 0, score: 0.9, metadata: {} }]
+    live.push({ type: 'sources', sources })
+    await vi.waitFor(() => expect(root.querySelector('.message-sources')?.textContent).toContain('中文词汇.md'))
     live.push({ type: 'thinking', text: 'First thought' })
     await vi.waitFor(() => expect(root.querySelector('.thinking-text')?.textContent).toBe('First thought'))
     expect(root.querySelector<HTMLDetailsElement>('.thinking-section')!.open).toBe(true)
@@ -407,6 +497,7 @@ describe('persistent chat UI', () => {
     live.push({ type: 'content', text: ' world' })
     await vi.waitFor(() => expect(root.querySelector('.markdown-content p')?.textContent).toBe('Hello world'))
     const assistant = message(firstId, '## Answer\n\nHello world', 'assistant')
+    assistant.sources = sources
     api.histories.set(firstId, [message(firstId, 'Explain'), assistant])
     live.push({ type: 'done', assistant_message_id: assistant.id })
     await vi.waitFor(() => expect(root.querySelector('.stop-generation')).toBeNull())
@@ -417,6 +508,7 @@ describe('persistent chat UI', () => {
     await ready(refreshed)
     expect(refreshed.querySelector('.thinking-section')).toBeNull()
     expect(refreshed.querySelector('.markdown-content p')?.textContent).toBe('Hello world')
+    expect(refreshed.querySelector('.message-sources')?.textContent).toContain('中文词汇.md')
   })
 
   it('stops partial generation without saving it and preserves the next draft', async () => {
@@ -479,6 +571,25 @@ describe('persistent chat UI', () => {
     await vi.waitFor(() => expect(root.querySelector('.chat-error')).toBeNull())
     expect(contents(root)).toEqual(['Explain', 'Saved answer'])
     expect(api.chatCalls()).toHaveLength(1)
+  })
+
+  it('allows navigation while the saved reply is waiting for a list refresh', async () => {
+    const api = server([conversation(firstId), conversation(secondId)], [message(secondId, 'Second chat')])
+    const root = mount()
+    await ready(root)
+    let listSignal: AbortSignal | null | undefined
+    api.setList((signal) => {
+      listSignal = signal
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      })
+    })
+    enter(await enterPrompt(root, 'Question'))
+    await vi.waitFor(() => expect(listSignal).toBeTruthy())
+    root.querySelectorAll<HTMLButtonElement>('.conversation-link')[1]!.click()
+    await vi.waitFor(() => expect(contents(root)).toEqual(['Second chat']))
+    expect(listSignal?.aborted).toBe(true)
+    expect(root.querySelector('.chat-error')).toBeNull()
   })
 
   it('cancels the active stream when the app is unmounted', async () => {

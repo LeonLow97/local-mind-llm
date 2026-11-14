@@ -1,5 +1,6 @@
 import type { ChatMessage, Conversation } from '../types/chat'
 import { isRecord, requestJson } from './client'
+import { isChatSource } from './chat'
 
 function isConversation(value: unknown): value is Conversation {
   return isRecord(value) && typeof value.id === 'string' && typeof value.title === 'string'
@@ -10,10 +11,11 @@ function isMessage(value: unknown): value is ChatMessage {
   return isRecord(value) && typeof value.id === 'string' && typeof value.conversation_id === 'string'
     && (value.role === 'user' || value.role === 'assistant') && typeof value.content === 'string'
     && typeof value.created_at === 'string'
+    && (value.sources === undefined || (Array.isArray(value.sources) && value.sources.every(isChatSource)))
 }
 
-export async function listConversations(): Promise<Conversation[]> {
-  const data = await requestJson('/conversations')
+export async function listConversations(signal?: AbortSignal): Promise<Conversation[]> {
+  const data = await requestJson('/conversations', { signal })
   if (!Array.isArray(data) || !data.every(isConversation)) throw new Error('Could not read conversation history.')
   return data
 }
