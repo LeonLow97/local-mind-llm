@@ -1,4 +1,4 @@
-# Local LLM Chat
+# LocalMind Chat
 
 ## Overview
 

@@ -95,7 +95,7 @@ function sendPrompt(content: string) {
         <div class="page-title"><h1 :title="showingDocuments ? 'Documents' : title">{{ showingDocuments ? 'Documents' : title }}</h1></div>
         <div class="topbar-actions">
           <button class="documents-button documents-toggle" type="button" :aria-pressed="showingDocuments" @click="toggleDocuments">{{ showingDocuments ? 'Back to chat' : 'Documents' }}</button>
-          <span class="preview-badge"><span class="status-dot"></span> Local model</span>
+          <span class="preview-badge"><span class="status-dot"></span> Local Mind</span>
           <button class="theme-toggle" type="button" role="switch" aria-label="Dark mode" :aria-checked="isDark" :title="isDark ? 'Switch to light mode' : 'Switch to dark mode'" @click="isDark = !isDark">
             <AppIcon :name="isDark ? 'sun' : 'moon'" />
           </button>
